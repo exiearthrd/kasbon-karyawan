@@ -1,0 +1,89 @@
+rules_version = '2';
+
+// Aturan keamanan database aplikasi Kasbon Karyawan.
+// Admin pertama: exiearthrd@gmail.com (hanya akun ini yang bisa mendaftarkan dirinya sendiri sebagai Admin).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function emailSaya() { return request.auth.token.email.lower(); }
+    function masuk() { return request.auth != null && request.auth.token.email != null; }
+    function akunSaya() { return /databases/$(database)/documents/users/$(emailSaya()); }
+    function terdaftar() { return masuk() && exists(akunSaya()) && get(akunSaya()).data.aktif == true; }
+    function peran() { return get(akunSaya()).data.peran; }
+    function isAdmin() { return terdaftar() && peran() == 'Admin'; }
+    function bisaInput() { return terdaftar() && (peran() == 'Admin' || peran() == 'Input'); }
+    function adminUtama() { return 'exiearthrd@gmail.com'; }
+
+    // ---------- Pengguna aplikasi (ID dokumen = email huruf kecil) ----------
+    match /users/{email} {
+      function penggunaValid() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['nama', 'email', 'peran', 'aktif', 'dibuat'])
+          && d.email == email
+          && d.peran in ['Admin', 'Input', 'Lihat']
+          && d.aktif is bool
+          && d.nama is string && d.nama.size() > 0 && d.nama.size() <= 40;
+      }
+      allow read: if isAdmin() || (masuk() && emailSaya() == email);
+      // Admin pertama boleh mendaftarkan dirinya sendiri, sekali saja.
+      allow create: if penggunaValid() && (
+        isAdmin()
+        || (masuk() && emailSaya() == email && email == adminUtama()
+            && request.resource.data.peran == 'Admin' && request.resource.data.aktif == true)
+      );
+      allow update: if isAdmin() && penggunaValid();
+      allow delete: if isAdmin() && email != emailSaya();
+    }
+
+    // ---------- Karyawan + transaksi kasbon/bayar ----------
+    match /karyawan/{id} {
+      function kolomValid() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['nama', 'divisi', 'tipe', 'status', 'saldoAwal', 'plan', 'catatan', 'diubah', 'tx'])
+          && d.nama is string && d.nama.size() > 0 && d.nama.size() <= 60
+          && d.status in ['Aktif', 'SP1', 'SP2', 'Out']
+          && d.tipe in ['Mingguan', 'Bulanan']
+          && d.saldoAwal is number && d.saldoAwal >= 0
+          && d.tx is list;
+      }
+      // transaksi baru milik pencatat sendiri, ditambahkan di akhir daftar
+      function tambahSatu(lama, baru) {
+        return baru.size() == lama.size() + 1
+          && baru[0:lama.size()] == lama
+          && baru[lama.size()].by == emailSaya()
+          && baru[lama.size()].t in ['K', 'B']
+          && baru[lama.size()].n is number && baru[lama.size()].n > 0
+          && baru[lama.size()].at is number
+          && baru[lama.size()].at > request.time.toMillis() - 900000
+          && baru[lama.size()].at < request.time.toMillis() + 900000;
+      }
+      // batalkan transaksi terakhir milik sendiri, maksimal 10 menit setelah dicatat
+      function batalSatu(lama, baru) {
+        return lama.size() > 0
+          && baru.size() == lama.size() - 1
+          && lama[0:baru.size()] == baru
+          && lama[baru.size()].by == emailSaya()
+          && request.time.toMillis() - lama[baru.size()].at < 600000;
+      }
+      function ubahOlehInput() {
+        let lama = resource.data;
+        let baru = request.resource.data;
+        return baru.diff(lama).affectedKeys().hasOnly(['tx', 'plan', 'diubah'])
+          && (baru.tx == lama.tx || tambahSatu(lama.tx, baru.tx) || batalSatu(lama.tx, baru.tx));
+      }
+
+      allow read: if terdaftar();
+      allow create: if kolomValid() && (
+        isAdmin()
+        || (bisaInput() && request.resource.data.status == 'Aktif' && request.resource.data.tx.size() == 0)
+      );
+      allow update: if kolomValid() && (isAdmin() || (bisaInput() && ubahOlehInput()));
+      allow delete: if isAdmin() && resource.data.tx.size() == 0;
+    }
+
+    // selain itu: tertutup
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
